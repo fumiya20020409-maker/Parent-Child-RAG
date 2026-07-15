@@ -505,22 +505,30 @@ def merge_documents_by_file(docs: list[Document]) -> list[Document]:
 # 10. 子層・親層のインデックスを構築
 #
 # 検索の流れ（直列）:
-#   ① 親層(サマリー VectorStoreIndex) で質問に近い IndexNode を最大3件選ぶ
+#   ① 親層(サマリー VectorStoreIndex) で質問に近い IndexNode を最大2件選ぶ
 #   ② IndexNode の index_id をキーに query_engine_dict を引いて子層へ潜る
 #   ③ 子層(詳細 VectorStoreIndex) の詳細チャンクから回答を生成する
 #
-# ★ 差分検知: summary インデックスが存在する場合でも、summary_cache.json に
-#    登録されていない新規ファイルを検出し、差分のみ追加インデックス化する。
+# ★ 差分検知: summary インデックスが存在する場合は、ファイルパス一覧だけを
+#    os.scandir で取得して summary_cache.json と比較する（ファイル内容は読まない）。
+#    新規ファイルがなければ SimpleDirectoryReader を完全スキップして高速起動する。
 # =========================================================================
 _summary_dir = os.path.join(PERSIST_DIR, "summary")
 
-# data/ の全ファイルを読み込んでファイル単位に統合
-print("データフォルダを読み込み中...", flush=True)
-_load_start = _time.time()
-all_documents = merge_documents_by_file(
-    SimpleDirectoryReader("data", filename_as_id=True).load_data()
-)
-print(f"  {len(all_documents)} 件のファイルを読み込みました ({_time.time() - _load_start:.1f}s)", flush=True)
+
+def _scan_data_file_ids(data_dir: str = "data") -> set[str]:
+    """
+    data/ 配下のファイルの絶対パスセットを返す。
+    SimpleDirectoryReader の doc_id は「絶対パス_part_N」形式になるため、
+    キャッシュキーの先頭がこのパスと一致するかで新規ファイルを判定する。
+    ファイル内容は一切読まない。
+    """
+    result = set()
+    for entry in os.scandir(data_dir):
+        if entry.is_file():
+            result.add(os.path.abspath(entry.path))
+    return result
+
 
 # summary_cache.json に登録済みの doc_id セットを取得
 if os.path.exists(SUMMARY_CACHE_PATH):
@@ -528,13 +536,18 @@ if os.path.exists(SUMMARY_CACHE_PATH):
         _existing_cache: dict = json.load(f)
     _indexed_ids = set(_existing_cache.keys())
 else:
+    _existing_cache = {}
     _indexed_ids = set()
 
-# 新規ファイル（キャッシュに存在しない doc_id）を抽出
-new_documents = [doc for doc in all_documents if doc.doc_id not in _indexed_ids]
-
 if not os.path.exists(_summary_dir):
-    # 初回: 全ファイルをインデックス化
+    # 初回: ファイル内容を読んでインデックス化
+    print("データフォルダを読み込み中...", flush=True)
+    _load_start = _time.time()
+    all_documents = merge_documents_by_file(
+        SimpleDirectoryReader("data", filename_as_id=True).load_data()
+    )
+    print(f"  {len(all_documents)} 件のファイルを読み込みました ({_time.time() - _load_start:.1f}s)", flush=True)
+
     print("初回起動: インデックスを構築します（初回のみ時間がかかります）", flush=True)
     _idx_start = _time.time()
     for doc in all_documents:
@@ -546,40 +559,48 @@ if not os.path.exists(_summary_dir):
     summary_index = build_summary_index(all_documents, PERSIST_DIR)
     print(f"  サマリーインデックス完了 ({_time.time() - _sum_start:.1f}s)", flush=True)
 
-elif new_documents:
-    # 差分あり: 新規ファイルだけ追加インデックス化してサマリーインデックスを更新
-    print(f"新規ファイルを {len(new_documents)} 件検出しました。差分インデックスを構築します。", flush=True)
-    for doc in new_documents:
-        print(f"  追加: {os.path.basename(doc.doc_id)}", flush=True)
-
-    # 新規ファイルの detail インデックスを作成
-    _idx_start = _time.time()
-    build_detail_indexes(new_documents, PERSIST_DIR)
-    print(f"  詳細インデックス完了 ({_time.time() - _idx_start:.1f}s)", flush=True)
-
-    # 既存サマリーインデックスをロード
-    storage_context = StorageContext.from_defaults(persist_dir=_summary_dir)
-    summary_index = cast(VectorStoreIndex, load_index_from_storage(storage_context))
-
-    # 新規ファイルの IndexNode を既存インデックスに追加
-    new_nodes = []
-    for doc in new_documents:
-        print(f"  [サマリー生成] {os.path.basename(doc.doc_id)}", flush=True)
-        summary = generate_summary(doc, SUMMARY_CACHE_PATH)
-        new_nodes.append(IndexNode(text=summary, index_id=doc.doc_id))
-    summary_index.insert_nodes(new_nodes)
-
-    # 更新後のサマリーインデックスを再保存
-    summary_index.storage_context.persist(persist_dir=_summary_dir)
-    print("差分インデックスの構築が完了しました。", flush=True)
-
 else:
-    # 差分なし: 保存済みインデックスをロードするだけ
-    print("保存済みインデックスをロード中...", flush=True)
-    _load_idx_start = _time.time()
-    storage_context = StorageContext.from_defaults(persist_dir=_summary_dir)
-    summary_index = cast(VectorStoreIndex, load_index_from_storage(storage_context))
-    print(f"インデックスのロード完了 ({_time.time() - _load_idx_start:.1f}s)", flush=True)
+    # インデックス済み: ファイルパスだけで新規ファイルを検出（内容は読まない）
+    # _indexed_ids の各キーは「絶対パス_part_N」形式なので、絶対パスで前方一致で照合する
+    _data_file_ids = _scan_data_file_ids("data")
+    _indexed_paths = {re.sub(r"_part_\d+$", "", k) for k in _indexed_ids}
+    _new_ids = _data_file_ids - _indexed_paths
+
+    if _new_ids:
+        # 差分あり: 新規ファイルだけ読み込んでインデックス化
+        print(f"新規ファイルを {len(_new_ids)} 件検出しました。差分インデックスを構築します。", flush=True)
+        for fid in _new_ids:
+            print(f"  追加: {os.path.basename(fid)}", flush=True)
+
+        _load_start = _time.time()
+        new_documents = merge_documents_by_file(
+            SimpleDirectoryReader(input_files=list(_new_ids), filename_as_id=True).load_data()
+        )
+        print(f"  {len(new_documents)} 件読み込み完了 ({_time.time() - _load_start:.1f}s)", flush=True)
+
+        _idx_start = _time.time()
+        build_detail_indexes(new_documents, PERSIST_DIR)
+        print(f"  詳細インデックス完了 ({_time.time() - _idx_start:.1f}s)", flush=True)
+
+        storage_context = StorageContext.from_defaults(persist_dir=_summary_dir)
+        summary_index = cast(VectorStoreIndex, load_index_from_storage(storage_context))
+
+        new_nodes = []
+        for doc in new_documents:
+            print(f"  [サマリー生成] {os.path.basename(doc.doc_id)}", flush=True)
+            summary = generate_summary(doc, SUMMARY_CACHE_PATH)
+            new_nodes.append(IndexNode(text=summary, index_id=doc.doc_id))
+        summary_index.insert_nodes(new_nodes)
+        summary_index.storage_context.persist(persist_dir=_summary_dir)
+        print("差分インデックスの構築が完了しました。", flush=True)
+
+    else:
+        # 差分なし: インデックスをロードするだけ（ファイル内容読み込みなし）
+        print("保存済みインデックスをロード中...", flush=True)
+        _load_idx_start = _time.time()
+        storage_context = StorageContext.from_defaults(persist_dir=_summary_dir)
+        summary_index = cast(VectorStoreIndex, load_index_from_storage(storage_context))
+        print(f"インデックスのロード完了 ({_time.time() - _load_idx_start:.1f}s)", flush=True)
 
 # 子層は LazyRetrieverDict で遅延ロード（起動時にディスクアクセスなし）
 lazy_retriever_dict = LazyRetrieverDict(PERSIST_DIR)
@@ -592,8 +613,8 @@ lazy_retriever_dict = LazyRetrieverDict(PERSIST_DIR)
 #   - IndexNode がヒットしたら lazy_retriever_dict からその doc_id の Retriever を取得
 #   - 子層の Retriever が生チャンクテキストをそのまま SYNTHESIZE に渡す
 # =========================================================================
-# ① 複数ファイルにまたがる質問に対応するため similarity_top_k=3 に設定
-vector_retriever = summary_index.as_retriever(similarity_top_k=3)
+# ① 複数ファイルにまたがる質問に対応するため similarity_top_k=2 に設定
+vector_retriever = summary_index.as_retriever(similarity_top_k=2)
 
 # lazy_retriever_dict に "vector" キーを追加して親層 retriever と統合する
 lazy_retriever_dict["vector"] = vector_retriever

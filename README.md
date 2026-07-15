@@ -260,7 +260,7 @@ python main.py
 
 | パラメータ | 場所 | デフォルト値 | 説明 |
 |---|---|---|---|
-| `similarity_top_k` | `main.py` L596 | 3 | 親層で取得するドキュメント数 |
+| `similarity_top_k` | `main.py` L617 | 2 | 親層で取得するドキュメント数 |
 | `similarity_top_k` | `LazyRetrieverDict` | 10 | 子層の Hybrid Search 候補数 |
 | `bm25_top_k` | `HybridRetriever` | 10 | BM25 候補数 |
 | `rrf_k` | `HybridRetriever` | 60 | RRF の定数（Cormack et al. 2009 推奨値） |
@@ -280,6 +280,55 @@ python main.py
 # llama_debug = LlamaDebugHandler(print_trace_on_end=True)
 # Settings.callback_manager = CallbackManager([llama_debug])
 ```
+
+---
+
+## 🔍 起動速度の調査・改善ログ
+
+実運用中に気になった点を計測・調査した記録。
+
+### 問題①：初回起動が 78 秒かかっていた
+
+`"ライブラリ読み込み完了 (78.5s)"` と表示されており異常に遅かった。
+
+**調査過程：**
+
+- `llama_index`, `openvino`, `ov_embedding` など各パッケージを単体で `import` して計測したところ合計は約 10 秒
+- `diagnose.py` を作って一括計測したところ全ステップ合計でも約 22 秒
+- コードは同じなのに `main.py` だけ遅い理由がわからなかった
+
+**原因：** VS Code の **Code Runner 拡張**が実行ボタン（▶）押下時に `main.py` をそのまま実行せず、`tempCodeRunnerFile.py` という一時ファイルに内容をコピーして実行していた。この一時ファイルにはコメントアウトしたはずのデバッグコードが有効のまま残っており、`LlamaDebugHandler` の import が追加の重いモジュールを引き込んでいた。
+
+**対策：** VS Code の `settings.json` に以下を追加し、Code Runner が元ファイルを直接実行するよう設定。
+
+```json
+"code-runner.executorMap": {
+    "python": "python $fullFileName"
+}
+```
+
+これにより `tempCodeRunnerFile.py` が生成されなくなり、**78 秒 → 約 14 秒**（通常の起動時間）に改善。
+
+---
+
+### 問題②：差分なし起動でも毎回 30 秒近くかかっていた
+
+インデックスが全て構築済みで差分がない場合でも、起動のたびに `data/` フォルダの全 112 ファイルを `SimpleDirectoryReader` で読み込んでいた（差分チェックのために内容が必要だったため）。
+
+**改善：** `os.scandir` でファイルパス一覧だけを取得し、`summary_cache.json` のキーと比較することで差分チェックを行うよう変更。新規ファイルがない場合は `SimpleDirectoryReader` を完全スキップ。
+
+- 変更前：毎回 **約 30 秒**（112 ファイルの内容読み込み）
+- 変更後：差分なし時 **約 1 秒**（ファイルパスの列挙のみ）
+
+なお `SimpleDirectoryReader` の `doc_id` は `絶対パス_part_N`（PDF のページ分割による）形式のため、`_part_N` サフィックスを除去してから比較している。
+
+---
+
+### 問題③：LLM 応答に 25 秒かかる
+
+Reranker 後に最大 6〜9 チャンクが Claude Sonnet に渡るため、入力トークンが多い。加えて接続先が `api.nextgen-beta.ica.ibm.com`（beta 環境）のため遅延が大きい。
+
+**対応：** 親層の `similarity_top_k` を `3 → 2` に変更し、LLM へ渡すチャンクを最大 9 → 6 に削減。beta 環境の遅延自体は変えられないためこれ以上の改善は現状困難。
 
 ---
 
