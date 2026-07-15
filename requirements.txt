@@ -1,0 +1,8 @@
+python-dotenv
+llama-index-core
+llama-index-llms-openai-like
+llama-index-embeddings-openvino
+optimum-intel[openvino]
+llama-index-readers-file[pymupdf]
+pymupdf
+rank_bm25
