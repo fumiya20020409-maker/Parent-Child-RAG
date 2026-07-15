@@ -1,3 +1,11 @@
+
+
+https://github.com/user-attachments/assets/b8cde2c0-f81f-4e57-af73-d0904fced9d2
+
+
+
+
+
 # 📄 Local RAG System with OpenVINO
 
 **LLM に社内ドキュメントを読み込ませ、日本語で質問応答ができるローカル RAG システム**
