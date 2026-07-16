@@ -668,8 +668,12 @@ while True:
     max_attempts = 5
     for attempt in range(max_attempts):
         try:
+            print("検索中...", end="\r", flush=True)
+            _t = time.time()
             response = query_engine.query(question)
             assert isinstance(response, StreamingResponse)
+            print(f"{'':12}\r", end="", flush=True)  # 「検索中...」を消す
+            print(f"\n回答（{time.time()-_t:.1f}s）: ", end="", flush=True)
             response.print_response_stream()
             print()  # 回答後の改行
             break
